@@ -1,0 +1,428 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/xxl6097/gofs/internal/config"
+	"github.com/xxl6097/gofs/internal/fsutil"
+)
+
+// 配置文件（settings.json）在线编辑接口。
+//
+// 为什么单独开一个接口而不是并进 /fs/settings：常规页提交的是「改动项」
+// （patch），这里提交的是**整份文件**。两者的校验与生效方式不同，混在一个
+// 请求体里只会让「没传某个字段」的语义打架。
+//
+// 安全边界与常规页一致：只有对服务根有读写权限的账号（requireAdmin）能读写。
+
+const (
+	// settingsFileMaxBytes 是设置文件内容的上限。settings.json 只存少量
+	// 结构化字段，正常几 KB；给 1 MiB 已远超实际需要，又不至于让一次
+	// 粘贴把内存与写盘撑爆。
+	settingsFileMaxBytes = 1 << 20
+	// settingsFileBodyMax 是请求体上限（含 JSON 转义带来的膨胀）。
+	settingsFileBodyMax = settingsFileMaxBytes + 64<<10
+)
+
+// settingsFileReply 是配置文件接口的响应。
+//
+// GET 返回磁盘上的原文（文件不存在/只存内存时给当前生效值的规范文本）；
+// PUT 额外带上本次保存的生效结果，供前端决定是否跳转。
+type settingsFileReply struct {
+	// Path 为设置文件路径；空表示 --settings-file ""（只存内存）。
+	Path string `json:"path"`
+	// Persistent 表示当前部署是否会把设置写入文件。
+	Persistent bool `json:"persistent"`
+	// Exists 表示文件当前是否存在（PUT 成功后恒为 true）。
+	Exists bool `json:"exists"`
+	// Valid 表示 Content 是否为可解析的设置 JSON。
+	Valid bool `json:"valid"`
+	// ParseError 在 Valid=false 时给出原因，便于用户在编辑器里修正。
+	ParseError string `json:"parse_error,omitempty"`
+	// Content 为文件原文（GET）或保存后的规范文本（PUT）。
+	Content string `json:"content"`
+
+	// 以下为当前生效值，供前端确认「这份文件会改掉什么」。
+	Title         string   `json:"title"`
+	UploadMaxSize int64    `json:"upload_max_size"`
+	EditMaxSize   int64    `json:"edit_max_size"`
+	PublicDirs    []string `json:"public_dirs"`
+	PathPrefix    string   `json:"path_prefix"`
+	ListenAddr    string   `json:"listen_addr"`
+	ListenPort    int      `json:"listen_port"`
+
+	// PathPrefixChanged / ListenChanged 仅 PUT 时可能出现：
+	// 前者表示访问前缀变了（前端应跳到新前缀），后者表示监听已热切换。
+	PathPrefixChanged bool   `json:"path_prefix_changed,omitempty"`
+	ListenChanged     bool   `json:"listen_changed,omitempty"`
+	ListenJumpURL     string `json:"listen_jump_url,omitempty"`
+}
+
+func (s *Server) handleSettingsFile(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		if !s.requireAdmin(w, r) {
+			return
+		}
+		rep, err := s.readSettingsFile()
+		if err != nil {
+			http.Error(w, "500 Internal Server Error: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		s.writeJSON(w, rep)
+	case http.MethodPut, http.MethodPost:
+		if !s.requireAdmin(w, r) {
+			return
+		}
+		s.updateSettingsFile(w, r)
+	default:
+		w.Header().Set("Allow", "GET, HEAD, PUT, POST")
+		http.Error(w, "405 Method Not Allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// settingsFileState 收集当前生效值（不含文件内容）。
+func (s *Server) settingsFileState() settingsFileReply {
+	path := s.settings.filePath()
+	dirs := s.settings.PublicDirs()
+	if dirs == nil {
+		// 显式给空数组而不是 null：前端不必为「没有公开目录」写两套分支。
+		dirs = []string{}
+	}
+	return settingsFileReply{
+		Path:          path,
+		Persistent:    path != "",
+		Valid:         true,
+		Title:         s.settings.Title(),
+		UploadMaxSize: s.settings.UploadMaxSize(),
+		EditMaxSize:   s.settings.EditMaxSize(),
+		PublicDirs:    dirs,
+		PathPrefix:    s.settings.PathPrefix(),
+		ListenAddr:    s.settings.ListenBind(),
+		ListenPort:    s.settings.ListenPort(),
+	}
+}
+
+// readSettingsFile 读取磁盘上的设置文件。
+//
+// 三种「没有原文」的情况都回退到当前生效值的规范文本，让编辑器打开就能用：
+//   - --settings-file ""（只存内存）；
+//   - 文件还不存在；
+//   - 文件存在但内容损坏 —— 这种情况仍返回原文（Valid=false），让用户能
+//     在页面里直接修复，而不是只看到一句「读取失败」。
+func (s *Server) readSettingsFile() (settingsFileReply, error) {
+	rep := s.settingsFileState()
+	path := rep.Path
+	if path == "" {
+		raw, err := s.settings.canonicalContent()
+		if err != nil {
+			return rep, err
+		}
+		rep.Content = string(raw)
+		return rep, nil
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			raw, cerr := s.settings.canonicalContent()
+			if cerr != nil {
+				return rep, cerr
+			}
+			rep.Content = string(raw)
+			return rep, nil
+		}
+		return rep, fmt.Errorf("读取设置文件失败：%w", err)
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, settingsFileMaxBytes+1))
+	if err != nil {
+		return rep, fmt.Errorf("读取设置文件失败：%w", err)
+	}
+	if len(raw) > settingsFileMaxBytes {
+		return rep, fmt.Errorf("设置文件超过 %d 字节，请在磁盘上直接处理", settingsFileMaxBytes)
+	}
+
+	rep.Exists = true
+	rep.Content = string(raw)
+	if _, perr := decodeSettingsDoc(raw); perr != nil {
+		rep.Valid = false
+		rep.ParseError = perr.Error()
+	}
+	return rep, nil
+}
+
+// updateSettingsFile 校验并保存整份设置文件。
+//
+// 生效方式与常规页一致：能热改的立即生效（标题、上限、公开目录、前缀、
+// 监听），需要重启的项（站点）在这里不做批量替换，要求保持原样。
+// 把监听放在最前面执行：它最可能失败（端口被占用），失败时其它项都还没动。
+func (s *Server) updateSettingsFile(w http.ResponseWriter, r *http.Request) {
+	path := s.settings.filePath()
+	if path == "" {
+		http.Error(w, "409 Conflict: 当前未配置设置文件（--settings-file 为空），设置只保存在内存中，无法写入",
+			http.StatusConflict)
+		return
+	}
+
+	var req struct {
+		Content string `json:"content"`
+	}
+	resetRead := withBodyReadDeadline(w, apiBodyReadTimeout)
+	defer resetRead()
+	dec := json.NewDecoder(io.LimitReader(r.Body, settingsFileBodyMax))
+	if err := dec.Decode(&req); err != nil {
+		http.Error(w, "400 Bad Request: 请求体必须是 {\"content\": \"…\"}", http.StatusBadRequest)
+		return
+	}
+	if len(req.Content) > settingsFileMaxBytes {
+		http.Error(w, fmt.Sprintf("400 Bad Request: 配置内容超过 %d 字节", settingsFileMaxBytes),
+			http.StatusBadRequest)
+		return
+	}
+
+	doc, err := decodeSettingsDoc([]byte(req.Content))
+	if err != nil {
+		http.Error(w, "400 Bad Request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// sites 的增删会改变挂载表（URL 路由），而「立即生效」的批量替换一旦
+	// 中途失败很难回退干净；现有实现只对「单条增删」做了完整校验。
+	// 所以这里要求它与当前运行期记录一致，把增删留给「常规」页。
+	if !sameSiteRecords(doc.Sites, s.settings.Sites()) {
+		http.Error(w, "400 Bad Request: 站点的增删请使用「常规」页；配置文件里请保留当前 sites 列表不变",
+			http.StatusBadRequest)
+		return
+	}
+
+	values, err := s.resolveSettingsDoc(doc)
+	if err != nil {
+		http.Error(w, "400 Bad Request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// 监听地址的变更必须先真正绑成功，再写进内存/文件 —— 顺序见 changeListen。
+	oldPrefix := s.settings.PathPrefix()
+	oldAddr := config.ListenAddr(s.settings.ListenBind(), s.settings.ListenPort())
+	listenChanged := values.listenBind != s.settings.ListenBind() ||
+		values.listenPort != s.settings.ListenPort()
+	var jump string
+	if listenChanged {
+		if !s.listenEditable() {
+			http.Error(w, "409 Conflict: 本服务未启用运行期改监听地址"+
+				"（未注入 Relistener，或以库方式嵌入由宿主监听）", http.StatusConflict)
+			return
+		}
+		// 与 changeListen 同一条兜底：路径上已有普通文件/目录时拒绝覆盖。
+		if strings.HasPrefix(values.listenBind, "/") {
+			if fi, lerr := os.Lstat(values.listenBind); lerr == nil && fi.Mode()&os.ModeSocket == 0 {
+				http.Error(w, fmt.Sprintf("400 Bad Request: %s 已存在且不是 socket，拒绝覆盖", values.listenBind),
+					http.StatusBadRequest)
+				return
+			}
+		}
+		addr, rerr := s.cfg.Relistener.Relisten(r.Context(), values.listenBind, values.listenPort)
+		if rerr != nil {
+			s.logger.Errorf("切换监听地址失败（旧地址 %s 未受影响）: %v", oldAddr, rerr)
+			http.Error(w, "400 Bad Request: "+rerr.Error(), http.StatusBadRequest)
+			return
+		}
+		jump = listenJumpURL(r, values.pathPrefix, oldAddr, addr)
+	}
+
+	if err := s.settings.replaceAll(values); err != nil {
+		s.logger.Errorf("配置文件落盘失败: %v", err)
+		http.Error(w, "500 Internal Server Error: 设置已生效，但写入设置文件失败："+err.Error(),
+			http.StatusInternalServerError)
+		return
+	}
+
+	if values.pathPrefix != oldPrefix {
+		s.migrateSessionCookie(w, r, oldPrefix, values.pathPrefix)
+	}
+	s.logger.Infof("配置文件已保存：%s", path)
+
+	rep := s.settingsFileState()
+	raw, err := s.settings.canonicalContent()
+	if err != nil {
+		http.Error(w, "500 Internal Server Error: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	rep.Content = string(raw)
+	rep.Exists = true
+	rep.Valid = true
+	rep.PathPrefixChanged = values.pathPrefix != oldPrefix
+	rep.ListenChanged = listenChanged
+	rep.ListenJumpURL = jump
+	s.writeJSON(w, rep)
+}
+
+// resolveSettingsDoc 把文件内容换算成一组可生效的运行期取值。
+//
+// 缺省语义与启动加载保持一致：
+//   - title 为空 → 启动参数的标题；
+//   - 两个上限缺省 → 启动参数的值；
+//   - path_prefix / listen_* 缺省 → 启动参数的值；
+//   - 启动参数显式给过的项压过文件 —— 这时文件里写另一个值会被拒绝，
+//     而不是「保存成功但重启后静默回退」。
+func (s *Server) resolveSettingsDoc(doc settingsDoc) (settingsValues, error) {
+	v := settingsValues{
+		title:         s.cfg.Title,
+		uploadMaxSize: s.cfg.UploadMaxSize,
+		editMaxSize:   s.cfg.EditMaxSize,
+		pathPrefix:    s.cfg.PathPrefix,
+		listenBind:    s.cfg.Bind,
+		listenPort:    s.cfg.Port,
+		sites:         append([]siteRecord(nil), doc.Sites...),
+	}
+	if strings.TrimSpace(v.title) == "" {
+		v.title = config.DefaultTitle
+	}
+
+	if t := strings.TrimSpace(doc.Title); t != "" {
+		title, err := normalizeTitle(doc.Title)
+		if err != nil {
+			return v, err
+		}
+		v.title = title
+	}
+	if doc.UploadMaxSize != nil {
+		if *doc.UploadMaxSize < 0 {
+			return v, errors.New("upload_max_size 不能为负数（0 表示不限制）")
+		}
+		v.uploadMaxSize = *doc.UploadMaxSize
+	}
+	if doc.EditMaxSize != nil {
+		// 与常规页、启动参数一致：编辑上限没有「不限制」这一档。
+		if *doc.EditMaxSize <= 0 {
+			return v, errors.New("edit_max_size 必须为正整数")
+		}
+		v.editMaxSize = *doc.EditMaxSize
+	}
+
+	if doc.PathPrefix != nil {
+		prefix, err := config.NormalizePathPrefix(*doc.PathPrefix)
+		if err != nil {
+			return v, fmt.Errorf("path_prefix 非法：%w", err)
+		}
+		if s.cfg.PathPrefix != "" && prefix != s.cfg.PathPrefix {
+			return v, fmt.Errorf("启动参数 --path-prefix 已指定 %q，文件里的 path_prefix 不会生效",
+				s.cfg.PathPrefix)
+		}
+		v.pathPrefix = prefix
+	}
+
+	if doc.ListenBind != nil {
+		bind := strings.TrimSpace(*doc.ListenBind)
+		if s.cfg.BindSet && bind != s.cfg.Bind {
+			return v, fmt.Errorf("启动参数已指定监听地址 %q，文件里的 listen_bind 不会生效", s.cfg.Bind)
+		}
+		if !s.cfg.BindSet {
+			v.listenBind = bind
+		}
+	}
+	if doc.ListenPort != nil {
+		if s.cfg.PortSet && *doc.ListenPort != s.cfg.Port {
+			return v, fmt.Errorf("启动参数已指定监听端口 %d，文件里的 listen_port 不会生效", s.cfg.Port)
+		}
+		if !s.cfg.PortSet {
+			v.listenPort = *doc.ListenPort
+		}
+	}
+
+	// 只有真的要换监听时才校验：已有部署可能用 --bind host:port 这种
+	// 「端口写在地址里」的写法，NormalizeListen 会拒绝它；文件没改这一项时，
+	// 没有理由因为旧写法让整份配置保存不了。
+	if v.listenBind != s.settings.ListenBind() || v.listenPort != s.settings.ListenPort() {
+		bind, port, err := config.NormalizeListen(v.listenBind, v.listenPort)
+		if err != nil {
+			return v, err
+		}
+		if !unixSocketPathUsable(bind) {
+			return v, fmt.Errorf("listen_bind 指向的 %q 已存在且不是 socket", bind)
+		}
+		v.listenBind, v.listenPort = bind, port
+	}
+
+	v.publicDirs = cleanSettingsPublicDirs(doc.PublicDirs)
+	return v, nil
+}
+
+// cleanSettingsPublicDirs 归一化公开目录：去空白、补前导斜杠、去重。
+//
+// 与 runtimeSettings.SetPublicDirs 同一套口径 —— 手工改写文件时写个
+// 不带前导斜杠的 "public" 也能被正常接受。
+func cleanSettingsPublicDirs(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, raw := range in {
+		d := strings.TrimSpace(raw)
+		if d == "" {
+			continue
+		}
+		c := fsutil.CleanURLPath(d)
+		if _, ok := seen[c]; ok {
+			continue
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	return out
+}
+
+// decodeSettingsDoc 严格解析一份设置文件。
+//
+// 用 DisallowUnknownFields：拼错的字段名（比如 "titel"）如果被静默忽略，
+// 用户会以为已经生效，直到重启才发现丢了 —— 这里直接报错更有用。
+func decodeSettingsDoc(raw []byte) (settingsDoc, error) {
+	var doc settingsDoc
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return doc, errors.New("配置内容为空（至少应是一个 JSON 对象，例如 {}）")
+	}
+	if trimmed[0] != '{' {
+		return doc, errors.New("顶层必须是一个 JSON 对象")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&doc); err != nil {
+		return doc, fmt.Errorf("JSON 解析失败：%w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return doc, errors.New("顶层只能有一个 JSON 对象")
+	}
+	if doc.Version < 0 || doc.Version > settingsDocVersion {
+		return doc, fmt.Errorf("不支持的 version %d（本版本最高 %d）", doc.Version, settingsDocVersion)
+	}
+	return doc, nil
+}
+
+// sameSiteRecords 比较两组站点记录（忽略顺序，因为顺序不影响 URL）。
+func sameSiteRecords(a, b []siteRecord) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	type rec struct{ path, label string }
+	counts := make(map[rec]int, len(b))
+	for _, r := range b {
+		counts[rec{r.Path, r.Label}]++
+	}
+	for _, r := range a {
+		k := rec{r.Path, r.Label}
+		if counts[k] == 0 {
+			return false
+		}
+		counts[k]--
+	}
+	return true
+}

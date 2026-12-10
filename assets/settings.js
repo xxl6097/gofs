@@ -19,6 +19,8 @@
 
   var BASE = (G.data && G.data.path_prefix) || '';
   var EP = BASE + '/fs/settings';
+  // 配置文件整份读写（见服务端 handler_settings_file.go）。
+  var EP_FILE = EP + '/file';
   var EP_UPGRADE = BASE + '/fs/upgrade';
   var EP_RESTART = BASE + '/fs/restart';
   var EP_UNINSTALL = BASE + '/fs/uninstall';
@@ -1172,6 +1174,284 @@
     return { el: p.el, footerItems: p.buttons || [] };
   }
 
+  // buildConfigFileTab 造「配置文件」页：直接读写 settings.json。
+  //
+  // 与常规页的分工：常规页给每一项配了控件与校验；这一页给的是**整份文件**，
+  // 适合批量修改、对照或从备份恢复。保存时服务端会重新走一遍同样的校验，
+  // 并把能热生效的项立即应用；站点的增删仍要走「常规」页（批量替换的失败
+  // 回退太脆弱，见服务端 resolveSettingsDoc 的说明）。
+  function buildConfigFileTab(ctx) {
+    var el = document.createElement('div');
+
+    var loading = document.createElement('div');
+    loading.className = 'hint-box';
+    loading.textContent = '正在读取配置文件…';
+    el.appendChild(loading);
+
+    var errBox = document.createElement('div');
+    errBox.className = 'hint-box danger';
+    errBox.hidden = true;
+
+    var meta = document.createElement('div');
+    meta.className = 'hint config-file-meta';
+    el.appendChild(meta);
+
+    var bar = document.createElement('div');
+    bar.className = 'row';
+    bar.style.margin = '4px 0 8px';
+    var reloadBtn = G.btn('重新读取', '', function () { reload(); });
+    var formatBtn = G.btn('格式化', '', function () { format(); });
+    bar.appendChild(reloadBtn);
+    bar.appendChild(formatBtn);
+    el.appendChild(bar);
+
+    var note = document.createElement('div');
+    note.className = 'hint';
+    G.setRichText(note, '保存时会重新校验；能热生效的项立即应用。' +
+      '**站点（sites）的增删请使用「常规」页**，这里请保持原样。');
+    el.appendChild(note);
+
+    var ta = document.createElement('textarea');
+    ta.className = 'config-json-editor';
+    ta.spellcheck = false;
+    ta.autocomplete = 'off';
+    ta.setAttribute('wrap', 'off');
+    ta.placeholder = '{\n  "version": 5\n}';
+    el.appendChild(ta);
+
+    el.appendChild(errBox);
+
+    var cur = null;      // 最近一次从服务端拿到的状态
+    var savedText = '';  // 最近一次读取/保存成功时的文本
+    var busy = false;
+
+    function showErr(msg) {
+      errBox.hidden = false;
+      errBox.textContent = msg;
+    }
+    function clearErr() { errBox.hidden = true; }
+
+    function setSaveEnabled(on) {
+      var b = document.getElementById('settings-file-save');
+      if (b) b.disabled = !on;
+    }
+
+    function renderMeta() {
+      meta.textContent = '';
+      if (!cur) return;
+      if (!cur.persistent) {
+        G.setRichText(meta, '当前以 --settings-file "" 运行：配置只存在内存里，**无法写入文件**。');
+        return;
+      }
+      meta.appendChild(document.createTextNode('文件：'));
+      var code = document.createElement('code');
+      code.textContent = cur.path;
+      meta.appendChild(code);
+      if (!cur.exists) {
+        meta.appendChild(document.createTextNode('（尚不存在，保存后创建）'));
+      } else if (!cur.valid) {
+        meta.appendChild(document.createTextNode('（当前内容不是合法的设置 JSON，修正后可直接保存）'));
+      }
+      if (cur.parse_error) {
+        var d = document.createElement('div');
+        d.textContent = cur.parse_error;
+        meta.appendChild(d);
+      }
+    }
+
+    function applyState(data) {
+      cur = data;
+      ta.value = data.content || '';
+      savedText = ta.value;
+      ta.readOnly = !data.persistent;
+      renderMeta();
+      setSaveEnabled(!!data.persistent);
+      if (!data.valid) {
+        showErr('当前文件内容无法解析：' + (data.parse_error || '未知错误'));
+      }
+    }
+
+    function load() {
+      if (busy) return;
+      busy = true;
+      loading.hidden = false;
+      loading.textContent = '正在读取配置文件…';
+      clearErr();
+      G.apiFetch(EP_FILE, { headers: { 'Accept': 'application/json' } })
+        .then(function (res) {
+          if (!res.ok) {
+            return res.text().then(function (t) {
+              throw new Error((t || '').trim() || ('HTTP ' + res.status));
+            });
+          }
+          return res.json();
+        })
+        .then(function (data) {
+          loading.hidden = true;
+          applyState(data);
+        })
+        .catch(function (e) {
+          loading.hidden = true;
+          loading.textContent = '读取配置文件失败：' + e.message;
+          setSaveEnabled(false);
+        })
+        .then(function () { busy = false; });
+    }
+
+    function dirty() {
+      return !!cur && ta.value !== savedText;
+    }
+
+    function reload() {
+      if (!dirty()) { load(); return; }
+      G.confirm({
+        title: '放弃未保存的修改？',
+        message: '重新读取会用磁盘上的内容覆盖编辑器里的改动。',
+        okLabel: '重新读取',
+        danger: true
+      }).then(function (ok) { if (ok) load(); });
+    }
+
+    function format() {
+      var text = ta.value;
+      if (!text.trim()) return;
+      try {
+        ta.value = JSON.stringify(JSON.parse(text), null, 2);
+        clearErr();
+      } catch (e) {
+        showErr('JSON 格式错误：' + e.message);
+      }
+    }
+
+    // confirmRisky 在提交前对「改错会把自己锁在门外」的两项再确认一次：
+    // 访问前缀与监听地址。规则与常规页保持一致，提示文案也一致。
+    async function confirmRisky(parsed) {
+      if (parsed.path_prefix !== undefined) {
+        var wantPrefix = String(parsed.path_prefix || '');
+        if (wantPrefix !== (cur.path_prefix || '')) {
+          var goOn = await G.confirm({
+            title: '确认修改访问路径前缀？',
+            message: '保存后本页会跳到 ' + (wantPrefix || '/') + '，服务只按新地址路由。',
+            detail: '反向代理须同步修改 location 为 ' + (wantPrefix || '/') +
+              '，否则新旧地址都无法打开。可用 --path-prefix 重启恢复。',
+            okLabel: '改并保存',
+            danger: true
+          });
+          if (!goOn) return false;
+        }
+      }
+      if (parsed.listen_bind !== undefined || parsed.listen_port !== undefined) {
+        // 缺省项按当前值算：只改端口时，地址那一项不应参与比较。
+        var nextAddr = parsed.listen_bind !== undefined
+          ? String(parsed.listen_bind || '') : (cur.listen_addr || '');
+        var nextPort = parsed.listen_port !== undefined
+          ? Number(parsed.listen_port) : cur.listen_port;
+        if (nextAddr !== (cur.listen_addr || '') || nextPort !== cur.listen_port) {
+          var okListen = await G.confirm({
+            title: '确认修改监听地址？',
+            message: '服务将**立即**改到 ' + (nextAddr || '所有网卡') + ':' + nextPort + ' 上监听。',
+            detail: '已有传输不中断，新连接走新地址。' +
+              'Docker 端口映射、防火墙、systemd、反代 upstream 需同步修改。',
+            okLabel: '改并保存',
+            danger: true
+          });
+          if (!okListen) return false;
+        }
+      }
+      return true;
+    }
+
+    function syncPageState(out) {
+      // 与常规页保存后一样，把这些值同步给页面其它地方使用。
+      if (out.title) G.data.title = out.title;
+      if (G.applySiteTitle) G.applySiteTitle();
+      G.data.upload_max_size = out.upload_max_size;
+      G.data.edit_max_size = out.edit_max_size;
+      if (out.public_dirs) G.data.public_dirs = out.public_dirs;
+    }
+
+    async function save() {
+      if (!cur || !cur.persistent) return;
+      clearErr();
+
+      var text = ta.value;
+      var parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch (e) {
+        showErr('JSON 格式错误：' + e.message);
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        showErr('顶层必须是一个 JSON 对象。');
+        return;
+      }
+      if (!(await confirmRisky(parsed))) return;
+
+      var btn = document.getElementById('settings-file-save');
+      if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+      try {
+        var res = await G.apiFetch(EP_FILE, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: text })
+        });
+        if (!res.ok) {
+          throw new Error((await res.text()).trim() || ('HTTP ' + res.status));
+        }
+        var out = await res.json();
+        syncPageState(out);
+
+        // 服务端返回的是规范化之后、实际写入的内容；用它刷新编辑器，
+        // 用户看到的就是「重启后会读到的那份」。
+        applyState(out);
+
+        // 监听变了优先处理：服务端给的跳转地址里已经带上了新前缀。
+        if (out.listen_jump_url) {
+          G.toast('ok', '配置文件已保存，监听地址已切换，正在跳转…');
+          location.assign(out.listen_jump_url);
+          return;
+        }
+        if (out.listen_changed) {
+          var why = (out.listen_addr || '').charAt(0) === '/'
+            ? '新地址是 unix socket，浏览器访问不到。'
+            : '当前请求不是直达监听端口（前面多半挡着反向代理），' +
+              '请同步把代理的 upstream 指到新地址。';
+          G.toast('warn', '配置文件已保存，监听地址已切换。本页不跳转：' + why);
+          if (out.path_prefix_changed) {
+            location.assign((out.path_prefix || '') + '/');
+          }
+          return;
+        }
+        if (out.path_prefix_changed) {
+          G.toast('ok', '配置文件已保存，访问前缀已修改，正在跳转…');
+          location.assign((out.path_prefix || '') + '/');
+          return;
+        }
+        G.toast('ok', '配置文件已保存并生效');
+        if (G.refresh) G.refresh();
+      } catch (e) {
+        showErr('保存失败：' + e.message);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '保存'; }
+        // 保存失败时保持可继续修改；成功时 applyState 已经设过，但
+        // finally 会把按钮恢复成可点，避免下次进入死状态。
+        setSaveEnabled(!!cur && !!cur.persistent);
+      }
+    }
+
+    load();
+
+    return {
+      el: el,
+      footerItems: [
+        { label: '取消', onClick: function () { ctx.close(); } },
+        { label: '保存', cls: 'primary', id: 'settings-file-save', disabled: true, onClick: function () { save(); } }
+      ],
+      dirty: dirty
+    };
+  }
+
   // ---------------------------------------------------------------- 等服务回来
 
   // healthOK 探一次 /fs/health，返回服务是否已经能响应。
@@ -1679,6 +1959,8 @@
     var defs = [];
     if (G.data.allow_settings) {
       defs.push({ id: 'general', label: '常规', build: buildGeneralTab });
+      // 配置文件整份编辑：同样要求服务根权限（服务端还会再校验一次）。
+      defs.push({ id: 'config', label: '配置文件', build: buildConfigFileTab });
     }
     if (G.data.allow_keys) {
       defs.push({ id: 'keys', label: '密钥', build: buildKeysTab });
@@ -1788,10 +2070,10 @@
       panes.scrollTop = 0;
     }
 
-    // footItemsFor 给出某页的底部按钮：常规页自带「取消/保存」，
+    // footItemsFor 给出某页的底部按钮：常规页与配置文件页自带「取消/保存」，
     // 其余页面都是「关闭」加上该页自己的动作（用户页的「新建用户」）。
     function footItemsFor(def) {
-      if (def.id === 'general') return def.tab.footerItems;
+      if (def.id === 'general' || def.id === 'config') return def.tab.footerItems;
       return [{ label: '关闭', onClick: function () { closeSelf(); } }]
         .concat(def.tab.footerItems || []);
     }
@@ -1802,32 +2084,35 @@
       while (src.firstChild) footEl.appendChild(src.firstChild);
     }
 
-    function hasDirtyGeneral() {
+    // activeTabDirty 询问当前页有没有未保存的改动。没有 dirty() 的页
+    // （密钥/用户/升级）永远算干净的。
+    function activeTabDirty() {
       var d = activeDef;
-      return !!(d && d.id === 'general' && d.tab && d.tab.dirty && d.tab.dirty());
+      return !!(d && d.tab && d.tab.dirty && d.tab.dirty());
     }
 
     function confirmLeaveDirty() {
-      if (!hasDirtyGeneral()) return Promise.resolve(true);
+      if (!activeTabDirty()) return Promise.resolve(true);
       return G.confirm({
         title: '放弃未保存的改动？',
-        message: '「常规」里有还没保存的设置，切走或关闭都会丢掉。',
+        message: '「' + (activeDef ? activeDef.label : '当前页') +
+          '」里有还没保存的设置，切走或关闭都会丢掉。',
         okLabel: '放弃',
         danger: true
       });
     }
 
-    // guardClose 只在「常规」有未保存改动时拦一下 —— 点底部按钮属于
+    // guardClose 只在当前页有未保存改动时拦一下 —— 点底部按钮属于
     // 明确意图，走 closeSelf 不经过这里，不会自找麻烦地再问一次。
     function guardClose() {
       if (allowClose) return true;
       // 上面还压着嵌套弹窗（密钥明文 / 新建用户）时不介入：
       // 每个弹窗都注册了自己的 ESC 处理，这里再弹确认会张冠李戴。
       if (document.querySelectorAll('#modal-root .modal-mask').length > 1) return true;
-      if (!hasDirtyGeneral()) return true;
+      if (!activeTabDirty()) return true;
       G.confirm({
         title: '放弃未保存的改动？',
-        message: '「常规」里有还没保存的设置。',
+        message: '「' + (activeDef ? activeDef.label : '当前页') + '」里有还没保存的设置。',
         okLabel: '放弃',
         danger: true
       }).then(function (ok) { if (ok) closeSelf(); });

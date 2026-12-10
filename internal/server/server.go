@@ -242,6 +242,9 @@ func (s *Server) Handler() http.Handler {
 	// 走密钥而非账号密码，所以放在 keys 之外单独注册。
 	mux.HandleFunc(upScriptName, s.handleUpScript)
 	mux.HandleFunc("/fs/settings", s.handleSettings)
+	// 配置文件（settings.json）整份读写：独立于上面的「改动项」接口，
+	// 语义与生效方式见 handler_settings_file.go。
+	mux.HandleFunc("/fs/settings/file", s.handleSettingsFile)
 	mux.HandleFunc("/fs/upgrade", s.handleUpgrade)
 	mux.HandleFunc("/fs/restart", s.handleRestart)
 	// 卸载是**独立**的扩展点（WithUninstaller），与 Restarter 无关。

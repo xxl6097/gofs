@@ -98,3 +98,4 @@ dist-shell/
 shell/stub/slot_gen.go
 shell/stub/.work-*
 
+/gitcommit.sh

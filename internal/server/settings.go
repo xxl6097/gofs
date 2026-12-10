@@ -167,6 +167,9 @@ func (s *runtimeSettings) SetListen(bind string, port int) error {
 	})
 }
 
+// settingsDocVersion 是设置文件当前格式版本（见 settingsDoc 的版本说明）。
+const settingsDocVersion = 5
+
 // settingsDoc 是设置文件的磁盘格式。
 //
 // 带 version 是为了以后加字段时能识别旧文件：
@@ -321,6 +324,47 @@ func (s *runtimeSettings) SetSites(v []siteRecord) error {
 	})
 }
 
+// snapshotDoc 在**一把锁**里把全部字段读成一份可落盘的快照。
+//
+// ⚠️ 不能像早先那样逐个字段去调访问器：每次调用各取一次 RLock，于是
+// 一次保存的读取会跨越另一次保存的写入 —— 两个管理员同时改**不同**字段时，
+// 后写的那份可能读到的是旧值，把先写的那份整个盖掉。内存里两个改动都在，
+// 磁盘上少一个，重启后静默回退（这条有并发用例钉着：
+// TestSettingsConcurrentSaveKeepsAllFields）。
+func (s *runtimeSettings) snapshotDoc() settingsDoc {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	doc := settingsDoc{
+		Version: settingsDocVersion,
+		Title:   s.title,
+		Sites:   append([]siteRecord(nil), s.sites...),
+	}
+	// 只在**与启动参数不同**时才写这几项。
+	//
+	// 为什么不无脑写：那样「恢复启动时的默认值」之后，文件里会留下一份
+	// 等于旧默认值的记录；运维以后把 --upload-max-size 改大，重启却仍被
+	// 那份旧记录压住 —— 参数明明改了却不生效，很难查。
+	if v := s.uploadMaxSize; v != s.cfg.UploadMaxSize {
+		doc.UploadMaxSize = &v
+	}
+	if v := s.editMaxSize; v != s.cfg.EditMaxSize {
+		doc.EditMaxSize = &v
+	}
+	if v := s.pathPrefix; v != s.cfg.PathPrefix {
+		doc.PathPrefix = &v
+	}
+	if v := s.listenBind; v != s.cfg.Bind {
+		doc.ListenBind = &v
+	}
+	if v := s.listenPort; v != s.cfg.Port {
+		doc.ListenPort = &v
+	}
+	// 公开目录始终写入：这是纯运行期配置，没有对应的启动参数。
+	doc.PublicDirs = append([]string(nil), s.publicDirs...)
+	return doc
+}
+
 // saveSettings 原子写回设置文件（路径为空时只留在内存里）。
 //
 // ⚠️ 必须把**当前全部**字段一起写：只写 title 会把 sites 清空 ——
@@ -330,44 +374,7 @@ func (s *runtimeSettings) saveSettings() error {
 	if path == "" {
 		return nil
 	}
-
-	// 在**一把锁**里把全部字段读成一份快照。
-	//
-	// ⚠️ 不能像早先那样逐个字段去调访问器：每次调用各取一次 RLock，于是
-	// 一次保存的读取会跨越另一次保存的写入 —— 两个管理员同时改**不同**字段时，
-	// 后写的那份可能读到的是旧值，把先写的那份整个盖掉。内存里两个改动都在，
-	// 磁盘上少一个，重启后静默回退（这条有并发用例钉着：
-	// TestSettingsConcurrentSaveKeepsAllFields）。
-	s.mu.RLock()
-	doc := settingsDoc{Version: 5, Title: s.title, Sites: append([]siteRecord(nil), s.sites...)}
-	uploadMax, editMax := s.uploadMaxSize, s.editMaxSize
-	pathPrefix, listenBind, listenPort := s.pathPrefix, s.listenBind, s.listenPort
-	publicDirs := append([]string(nil), s.publicDirs...)
-	s.mu.RUnlock()
-
-	// 只在**与启动参数不同**时才写这几项。
-	//
-	// 为什么不无脑写：那样「恢复启动时的默认值」之后，文件里会留下一份
-	// 等于旧默认值的记录；运维以后把 --upload-max-size 改大，重启却仍被
-	// 那份旧记录压住 —— 参数明明改了却不生效，很难查。
-	if v := uploadMax; v != s.cfg.UploadMaxSize {
-		doc.UploadMaxSize = &v
-	}
-	if v := editMax; v != s.cfg.EditMaxSize {
-		doc.EditMaxSize = &v
-	}
-	if v := pathPrefix; v != s.cfg.PathPrefix {
-		doc.PathPrefix = &v
-	}
-	if v := listenBind; v != s.cfg.Bind {
-		doc.ListenBind = &v
-	}
-	if v := listenPort; v != s.cfg.Port {
-		doc.ListenPort = &v
-	}
-	// 公开目录始终写入：这是纯运行期配置，没有对应的启动参数。
-	doc.PublicDirs = publicDirs
-	raw, err := json.MarshalIndent(doc, "", "  ")
+	raw, err := json.MarshalIndent(s.snapshotDoc(), "", "  ")
 	if err != nil {
 		return err
 	}
@@ -401,6 +408,48 @@ func (s *runtimeSettings) saveSettings() error {
 		return err
 	}
 	return nil
+}
+
+// filePath 返回设置文件的持久化路径（空表示只存内存）。
+func (s *runtimeSettings) filePath() string { return s.settingsFile }
+
+// canonicalContent 返回当前设置对应的规范 JSON 文本。
+//
+// 与 saveSettings 写出的内容完全一致，只是不碰磁盘 —— 「配置文件」页在
+// 文件尚不存在（或只存内存）时用它给出一份可编辑的初稿。
+func (s *runtimeSettings) canonicalContent() ([]byte, error) {
+	return json.MarshalIndent(s.snapshotDoc(), "", "  ")
+}
+
+// settingsValues 是一次性替换运行时设置所需的全部取值。
+//
+// 只给「配置文件」页用：它把整份 settings.json 作为一次修改提交，因此
+// 不能再走逐个 Set*（每个都会单独落盘一次，中途失败会留下半套配置）。
+type settingsValues struct {
+	title         string
+	uploadMaxSize int64
+	editMaxSize   int64
+	pathPrefix    string
+	listenBind    string
+	listenPort    int
+	sites         []siteRecord
+	publicDirs    []string
+}
+
+// replaceAll 用一组新取值整体替换运行期设置并落盘一次。
+func (s *runtimeSettings) replaceAll(v settingsValues) error {
+	return s.mutate(func() {
+		s.mu.Lock()
+		s.title = v.title
+		s.uploadMaxSize = v.uploadMaxSize
+		s.editMaxSize = v.editMaxSize
+		s.pathPrefix = v.pathPrefix
+		s.listenBind = v.listenBind
+		s.listenPort = v.listenPort
+		s.sites = append([]siteRecord(nil), v.sites...)
+		s.publicDirs = append([]string(nil), v.publicDirs...)
+		s.mu.Unlock()
+	})
 }
 
 // newRuntimeSettings 依据启动配置与启动根目录构造运行时设置。

@@ -1546,6 +1546,34 @@ table.listing {
 
 .settings-panel .field { margin-bottom: 20px; }
 .settings-panel .field:last-of-type { margin-bottom: 6px; }
+
+/* 「配置文件」页：直接编辑 settings.json 的原始 JSON。
+   等宽字体 + 不换行，保留用户自己的缩进；高度给足一屏，避免编辑时
+   反复滚动整个弹窗。 */
+.config-json-editor {
+  width: 100%;
+  min-height: 360px;
+  box-sizing: border-box;
+  padding: 12px 14px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: var(--fs-sm);
+  line-height: 1.65;
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+  color: var(--text);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.config-json-editor:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+/* 文件路径可能很长：允许在任意位置折行，别把弹窗撑宽。 */
+.config-file-meta { word-break: break-all; }
+.config-file-meta code { user-select: text; }
 /* 设置页的分组标题：把一长串字段切成可扫读的几段。 */
 .settings-section-title {
   margin: 6px 0 12px;
