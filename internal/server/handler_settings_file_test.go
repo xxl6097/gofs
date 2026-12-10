@@ -2,11 +2,15 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/xxl6097/gofs/internal/fsutil"
 )
 
 // settingsFileServer 造一个带持久化设置文件的实例。
@@ -162,16 +166,15 @@ func TestSettingsFileRejectsInvalidJSON(t *testing.T) {
 	}
 }
 
-// TestSettingsFileIgnoresUnknownFields 覆盖用户实际遇到的场景：
-// settings.json 里混入了 GET /fs/settings 的派生字段（allow_roots），
-// 或拼错的字段名。编辑器应能打开、能保存，并明确列出被忽略的字段，
-// 而不是整份文件报「unknown field」。
+// TestSettingsFileIgnoresUnknownFields 覆盖「文件里混入不认识的字段」：
+// 编辑器应能打开、能保存，并明确列出被忽略的字段，而不是整份文件报
+// 「unknown field」。
 func TestSettingsFileIgnoresUnknownFields(t *testing.T) {
 	sf := filepath.Join(t.TempDir(), "settings.json")
 	raw := `{
-  "version": 5,
+  "version": 6,
   "title": "旧标题",
-  "allow_roots": ["/tmp"],
+  "not_a_setting": {"x": 1},
   "titel": "拼错了"
 }`
 	writeFile(t, sf, []byte(raw))
@@ -185,7 +188,7 @@ func TestSettingsFileIgnoresUnknownFields(t *testing.T) {
 	if rep["valid"] != true {
 		t.Errorf("带未知字段的文件应可读取，valid = %v（%v）", rep["valid"], rep["parse_error"])
 	}
-	for _, want := range []string{"allow_roots", "titel"} {
+	for _, want := range []string{"not_a_setting", "titel"} {
 		if !replyListContains(rep["ignored_fields"], want) {
 			t.Errorf("ignored_fields 缺少 %q：%v", want, rep["ignored_fields"])
 		}
@@ -193,9 +196,9 @@ func TestSettingsFileIgnoresUnknownFields(t *testing.T) {
 
 	// 保存后未知字段按规范格式丢弃，其它字段正常生效。
 	content := `{
-  "version": 5,
+  "version": 6,
   "title": "新标题",
-  "allow_roots": ["/tmp"],
+  "not_a_setting": {"x": 1},
   "titel": "拼错了"
 }`
 	put := putSettingsFile(t, s, content, nil)
@@ -206,14 +209,14 @@ func TestSettingsFileIgnoresUnknownFields(t *testing.T) {
 	if out["title"] != "新标题" {
 		t.Errorf("title = %v，期望 新标题", out["title"])
 	}
-	if !replyListContains(out["ignored_fields"], "allow_roots") {
+	if !replyListContains(out["ignored_fields"], "not_a_setting") {
 		t.Errorf("保存响应应列出被忽略的字段：%v", out["ignored_fields"])
 	}
 	onDisk, err := os.ReadFile(sf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(onDisk), "allow_roots") || strings.Contains(string(onDisk), "titel") {
+	if strings.Contains(string(onDisk), "not_a_setting") || strings.Contains(string(onDisk), "titel") {
 		t.Errorf("规范格式不应保留未识别字段：\n%s", onDisk)
 	}
 
@@ -221,6 +224,133 @@ func TestSettingsFileIgnoresUnknownFields(t *testing.T) {
 	again := decodeReply(t, do(t, s, http.MethodGet, "/fs/settings/file", nil, nil).body)
 	if _, ok := again["ignored_fields"]; ok {
 		t.Errorf("规范文件不应再有 ignored_fields：%v", again["ignored_fields"])
+	}
+}
+
+// TestSettingsFileAllowRoots 覆盖 allow_roots 的完整往返：
+// 文件里给了就以它为准（换根与加站点范围都跟着变）；保存后持久化；
+// 删掉后回到启动默认；空数组表示全部关死。
+func TestSettingsFileAllowRoots(t *testing.T) {
+	root := t.TempDir()
+	// 默认范围是启动根的父目录，这里另选一个不在其中的目录。
+	other, err := os.MkdirTemp("", "gofs-allow-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(other) })
+	if other, err = fsutil.NormalizePath(other); err != nil {
+		t.Fatal(err)
+	}
+
+	sf := filepath.Join(t.TempDir(), "settings.json")
+	cfg := testConfig(t, root)
+	cfg.SettingsFile = sf
+	s := newTestServer(t, cfg)
+
+	defaults := s.settings.AllowRoots()
+	if len(defaults) == 0 {
+		t.Fatal("启动默认范围不应为空")
+	}
+	defaultBase := defaults[0]
+
+	// 相对路径会被明确拒绝（而不是静默按 CWD 解析）。
+	bad := putSettingsFile(t, s, `{"version":6,"allow_roots":["relative/path"]}`, nil)
+	if bad.code != http.StatusBadRequest || !strings.Contains(bad.body, "绝对路径") {
+		t.Fatalf("相对路径应被拒绝，返回 %d：%s", bad.code, bad.body)
+	}
+
+	content := fmt.Sprintf(`{"version":6,"allow_roots":[%q]}`, other)
+	put := putSettingsFile(t, s, content, nil)
+	if put.code != http.StatusOK {
+		t.Fatalf("保存返回 %d：%s", put.code, put.body)
+	}
+	if got := s.settings.AllowRoots(); !reflect.DeepEqual(got, []string{other}) {
+		t.Errorf("AllowRoots = %v，期望 [%s]", got, other)
+	}
+	if got := s.settings.SiteRoots(); !reflect.DeepEqual(got, []string{other}) {
+		t.Errorf("SiteRoots = %v，期望 [%s]", got, other)
+	}
+	if !s.settings.AllowsRoot(other) {
+		t.Errorf("allow_roots 里的目录应可切换")
+	}
+	if s.settings.AllowsRoot(defaultBase) {
+		t.Errorf("文件指定 allow_roots 后，启动默认范围不应再被放行：%s", defaultBase)
+	}
+
+	// 常规页拿到的设置响应也应反映新范围（界面提示用）。
+	rep := decodeReply(t, do(t, s, http.MethodGet, "/fs/settings", nil, nil).body)
+	if !replyListContains(rep["allow_roots"], other) {
+		t.Errorf("/fs/settings 的 allow_roots = %v，应包含 %s", rep["allow_roots"], other)
+	}
+	if !replyListContains(rep["site_roots"], other) {
+		t.Errorf("/fs/settings 的 site_roots = %v，应包含 %s", rep["site_roots"], other)
+	}
+	if rep["site_allow_any"] != false {
+		t.Errorf("site_allow_any = %v，期望 false", rep["site_allow_any"])
+	}
+
+	// 文件里必须留下 allow_roots；重建实例后仍然生效。
+	onDisk, err := os.ReadFile(sf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(onDisk), `"allow_roots"`) {
+		t.Errorf("allow_roots 未落盘：\n%s", onDisk)
+	}
+	cfg2 := testConfig(t, root)
+	cfg2.SettingsFile = sf
+	s2 := newTestServer(t, cfg2)
+	if got := s2.settings.AllowRoots(); !reflect.DeepEqual(got, []string{other}) {
+		t.Errorf("重启后 AllowRoots = %v，期望 [%s]", got, other)
+	}
+
+	// 常规页保存其它项（标题）时不能把 allow_roots 弄丢。
+	ch := do(t, s2, http.MethodPut, "/fs/settings",
+		strings.NewReader(`{"title":"改标题"}`), nil)
+	if ch.code != http.StatusOK {
+		t.Fatalf("改标题返回 %d：%s", ch.code, ch.body)
+	}
+	onDisk, err = os.ReadFile(sf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(onDisk), `"allow_roots"`) {
+		t.Errorf("改标题后 allow_roots 丢失：\n%s", onDisk)
+	}
+
+	// 删掉 allow_roots：回到启动默认，文件里也不再保留。
+	put = putSettingsFile(t, s2, `{"version":6,"title":"改标题"}`, nil)
+	if put.code != http.StatusOK {
+		t.Fatalf("删除 allow_roots 返回 %d：%s", put.code, put.body)
+	}
+	if got := s2.settings.AllowRoots(); !reflect.DeepEqual(got, defaults) {
+		t.Errorf("删除后 AllowRoots = %v，期望启动默认 %v", got, defaults)
+	}
+	onDisk, err = os.ReadFile(sf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(onDisk), `"allow_roots"`) {
+		t.Errorf("删除后不应再写 allow_roots：\n%s", onDisk)
+	}
+
+	// 显式空数组：不开放换根/加站点，并且作为空数组落盘。
+	put = putSettingsFile(t, s2, `{"version":6,"allow_roots":[]}`, nil)
+	if put.code != http.StatusOK {
+		t.Fatalf("清空 allow_roots 返回 %d：%s", put.code, put.body)
+	}
+	if got := s2.settings.AllowRoots(); len(got) != 0 {
+		t.Errorf("AllowRoots = %v，期望空", got)
+	}
+	if s2.settings.AllowsRoot(defaultBase) {
+		t.Errorf("空 allow_roots 时不应放行任何目录")
+	}
+	onDisk, err = os.ReadFile(sf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.ReplaceAll(string(onDisk), " ", ""), `"allow_roots":[]`) {
+		t.Errorf("空数组也应落盘：\n%s", onDisk)
 	}
 }
 

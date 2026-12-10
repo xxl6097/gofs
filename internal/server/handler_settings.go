@@ -81,8 +81,12 @@ type settingsReply struct {
 	MultiRoot bool `json:"multi_root"`
 	// Roots 为全部挂载点（[0] 是主目录），供界面展示与增删站点。
 	Roots []rootInfo `json:"roots,omitempty"`
-	// SiteRoots 为显式配置的白名单前缀；空数组表示不限制目录。
+	// SiteRoots 为显式配置的白名单前缀。
+	// 为空时是否「不限制」要看 SiteAllowAny：allow-any-site 下才是任意目录；
+	// allow_roots 被显式清空时，空数组表示谁都不能挂。
 	SiteRoots []string `json:"site_roots,omitempty"`
+	// SiteAllowAny 表示 --allow-any-site 已放开“管理员可挂载任意目录”。
+	SiteAllowAny bool `json:"site_allow_any"`
 	// SitesEditable 表示当前是否允许在页面上增删站点。
 	// 与根目录可切换同属一个开关家族（--no-root-switch）；主目录是单文件
 	// 模式时也不允许 —— 那时整台服务只暴露一个文件，加站点没有意义。
@@ -191,6 +195,7 @@ func (s *Server) buildSettings(admin bool) settingsReply {
 	rep.MultiRoot = s.MultiRoot()
 	rep.SitesEditable = s.cfg.AllowRootSwitch && s.res.SingleFile() == ""
 	rep.SiteRoots = s.settings.SiteRoots()
+	rep.SiteAllowAny = s.cfg.AllowAnySite
 	for _, m := range s.Mounts() {
 		url := "/" + m.Label
 		if m.Label == s.res.Primary().Label {
@@ -554,9 +559,14 @@ func (s *Server) addSite(path, wantLabel string) (fsutil.Mount, error) {
 	// 默认只允许启动根的同级目录；显式 --root-allow 可按前缀收窄/放宽，
 	// --allow-any-site 才恢复“挂载主机任意目录”的旧行为。
 	if !s.settings.AllowsSite(abs) {
+		roots := s.settings.SiteRoots()
+		if len(roots) == 0 {
+			return fsutil.Mount{}, errors.New("目标目录超出白名单；当前可挂载范围为空，" +
+				"请先在「设置 → 配置文件」里设置 allow_roots")
+		}
 		return fsutil.Mount{}, errors.New("目标目录超出白名单；当前可挂载范围：" +
-			strings.Join(s.settings.SiteRoots(), "、") +
-			"（可用 --root-allow 指定白名单，或 --allow-any-site 显式放开）")
+			strings.Join(roots, "、") +
+			"（可在「设置 → 配置文件」里修改 allow_roots，或用 --root-allow 启动参数）")
 	}
 	info, err := os.Stat(abs)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -695,9 +705,14 @@ func (s *Server) switchRoot(newRoot string) error {
 	}
 
 	if !s.settings.AllowsRoot(abs) {
+		roots := s.settings.AllowRoots()
+		if len(roots) == 0 {
+			return errors.New("目标目录超出允许范围；当前 allow_roots 为空，" +
+				"请先在「设置 → 配置文件」里添加可切换目录")
+		}
 		return errors.New("目标目录超出允许范围；可切换的路径前缀：" +
-			strings.Join(s.settings.AllowRoots(), "、") +
-			"（启动时用 --root-allow 可放开更多位置）")
+			strings.Join(roots, "、") +
+			"（可在「设置 → 配置文件」里修改 allow_roots，或用 --root-allow 启动参数）")
 	}
 
 	info, err := os.Stat(abs)

@@ -458,9 +458,12 @@
       // 可挂范围：默认只允许启动根的同级目录；--root-allow / --allow-any-site
       // 决定最终范围。返回空数组表示不限制（allow-any-site）。
       var roots = data.site_roots || [];
+      var scope = data.site_allow_any
+        ? '可挂任意目录'
+        : (roots.length ? '范围：' + roots.join('、')
+                        : '范围为空（在「配置文件」页设置 allow_roots）');
       G.setRichText(siteHint, editable
-        ? '挂载在 /<标签>/，**立即生效**。' +
-          (roots.length ? '范围：' + roots.join('、') : '可挂任意目录') +
+        ? '挂载在 /<标签>/，**立即生效**。' + scope +
           '　·　同名子目录会被遮蔽。'
         : '--no-root-switch 已禁止运行期改动服务目录。');
 
@@ -625,9 +628,10 @@
         rootCurRoot = c.root || '';
         rootInput.placeholder = c.root || '/srv/data';
         rootInput.disabled = !c.root_switchable;
+        var roots = c.allow_roots || [];
         rootHint.textContent = c.root_switchable
-          ? '服务在 /　·　可切换：' + (c.allow_roots || []).join('、') +
-            '　·　相对路径从当前根往下'
+          ? '服务在 /　·　可切换：' + (roots.length ? roots.join('、') : '（空，无法切换）') +
+            '　·　相对路径从当前根往下；可在「配置文件」页改 allow_roots'
           : (c.multi_root
               ? '服务在 /　·　有附加站点时不能换根，请先移除站点'
               : '--no-root-switch 已禁止运行期换根');
@@ -1208,7 +1212,9 @@
     var note = document.createElement('div');
     note.className = 'hint';
     G.setRichText(note, '保存时会重新校验；能热生效的项立即应用。' +
-      '**站点（sites）的增删请使用「常规」页**，这里请保持原样。');
+      '**站点（sites）的增删请使用「常规」页**，这里请保持原样。' +
+      '换根/加站点的范围用 allow_roots 配置：文件里有这一项时以它为准，' +
+      '删掉则回到启动默认（启动根的父目录 + --root-allow）。');
     el.appendChild(note);
 
     var ta = document.createElement('textarea');

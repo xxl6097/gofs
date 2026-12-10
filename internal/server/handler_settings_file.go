@@ -61,6 +61,7 @@ type settingsFileReply struct {
 	UploadMaxSize int64    `json:"upload_max_size"`
 	EditMaxSize   int64    `json:"edit_max_size"`
 	PublicDirs    []string `json:"public_dirs"`
+	AllowRoots    []string `json:"allow_roots"`
 	PathPrefix    string   `json:"path_prefix"`
 	ListenAddr    string   `json:"listen_addr"`
 	ListenPort    int      `json:"listen_port"`
@@ -103,6 +104,10 @@ func (s *Server) settingsFileState() settingsFileReply {
 		// 显式给空数组而不是 null：前端不必为「没有公开目录」写两套分支。
 		dirs = []string{}
 	}
+	roots := s.settings.AllowRoots()
+	if roots == nil {
+		roots = []string{}
+	}
 	return settingsFileReply{
 		Path:          path,
 		Persistent:    path != "",
@@ -111,6 +116,7 @@ func (s *Server) settingsFileState() settingsFileReply {
 		UploadMaxSize: s.settings.UploadMaxSize(),
 		EditMaxSize:   s.settings.EditMaxSize(),
 		PublicDirs:    dirs,
+		AllowRoots:    roots,
 		PathPrefix:    s.settings.PathPrefix(),
 		ListenAddr:    s.settings.ListenBind(),
 		ListenPort:    s.settings.ListenPort(),
@@ -293,6 +299,8 @@ func (s *Server) resolveSettingsDoc(doc settingsDoc) (settingsValues, error) {
 		listenBind:    s.cfg.Bind,
 		listenPort:    s.cfg.Port,
 		sites:         append([]siteRecord(nil), doc.Sites...),
+		allowRoots:    s.settings.DefaultAllowRoots(),
+		siteRoots:     s.settings.DefaultSiteRoots(),
 	}
 	if strings.TrimSpace(v.title) == "" {
 		v.title = config.DefaultTitle
@@ -377,6 +385,19 @@ func (s *Server) resolveSettingsDoc(doc settingsDoc) (settingsValues, error) {
 		v.listenBind, v.listenPort = bind, port
 	}
 
+	// 换根/加站点范围：文件里有 allow_roots 时以它为准，缺省用启动默认
+	// （启动根的父目录 + --root-allow）。两者都同时作用于加站点，与
+	// --root-allow 的语义保持一致。
+	if doc.AllowRoots != nil {
+		roots, err := normalizeAllowRootsStrict(*doc.AllowRoots)
+		if err != nil {
+			return v, fmt.Errorf("allow_roots 非法：%w", err)
+		}
+		v.allowRoots = roots
+		v.siteRoots = copyStrings(roots)
+		v.allowRootsFromFile = true
+	}
+
 	v.publicDirs = cleanSettingsPublicDirs(doc.PublicDirs)
 	return v, nil
 }
@@ -418,6 +439,7 @@ var knownSettingsDocFields = map[string]struct{}{
 	"listen_bind":     {},
 	"listen_port":     {},
 	"public_dirs":     {},
+	"allow_roots":     {},
 }
 
 // decodeSettingsDoc 解析一份设置文件，返回文档与「被忽略的顶层字段」。

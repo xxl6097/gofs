@@ -63,17 +63,29 @@ type runtimeSettings struct {
 
 	// allowRoots 是「允许把服务根目录切换到哪些地方」的前缀列表。
 	//
-	// 由启动时的根目录推导而来，**之后不再变化**：如果跟着当前根一起变，
-	// 那切到子目录之后就再也切不回来了（范围会跟着收窄）。
+	// 启动默认是「启动根的父目录 + --root-allow」；settings.json 里给了
+	// allow_roots 时以文件为准。它可以在运行期通过「配置文件」页修改，
+	// 所以读写都要持 mu。
 	allowRoots []string
+	// allowRootsFromFile 表示 allowRoots/siteRoots 来自 settings.json 的
+	// allow_roots（而不是启动默认）。写盘时据此决定是否保留这一项：
+	// 文件里原本有就继续写，没有就不凭空加。
+	allowRootsFromFile bool
 
-	// siteRoots 是**显式**配置的路径前缀（--root-allow / RootAllow），
-	// 不包含上面那个推导出来的父目录。
+	// siteRoots 是加站点时的白名单前缀。
 	//
-	// 加站点默认与换根一致，限在 allowRoots 内；只有显式
-	// --allow-any-site 才放开到主机任意目录。要区分「用户显式写了白名单」
-	// 与「我们替他推出来的默认范围」，就必须把它单独存着。
+	// 启动默认是 --root-allow；文件里的 allow_roots 会同时设置它（与
+	// --root-allow 同时约束换根与加站点的语义一致）。为空时 AllowsSite
+	// 回退到 allowRoots。
 	siteRoots []string
+
+	// defaultAllowRoots / defaultSiteRoots 是启动时的默认范围，之后不变。
+	//
+	// 文件里没有 allow_roots 时作为缺省值；文件里有、随后又被删掉时，
+	// 也回落到这里（与「删掉字段 = 恢复启动默认」的语义一致）。
+	defaultAllowRoots []string
+	defaultSiteRoots  []string
+
 	// allowAnySite 对应 --allow-any-site：显式承担”管理员可挂载主机任意目录”。
 	allowAnySite bool
 	// publicDirs 是无需登录即可只读访问的路径前缀列表。
@@ -168,7 +180,7 @@ func (s *runtimeSettings) SetListen(bind string, port int) error {
 }
 
 // settingsDocVersion 是设置文件当前格式版本（见 settingsDoc 的版本说明）。
-const settingsDocVersion = 5
+const settingsDocVersion = 6
 
 // settingsDoc 是设置文件的磁盘格式。
 //
@@ -179,6 +191,7 @@ const settingsDocVersion = 5
 //	3 起多了两个上限（upload_max_size / edit_max_size）
 //	4 起多了 path_prefix
 //	5 起多了 listen_bind / listen_port
+//	6 起多了 allow_roots（运行期可配置的换根/加站点范围）
 //
 // 两个上限用**指针**：上传上限的 0 是有意义的取值（不限制），
 // 用零值当「没存过」会把「不限制」读成「没设置」。
@@ -199,6 +212,10 @@ type settingsDoc struct {
 	ListenPort *int    `json:"listen_port,omitempty"`
 	// 公开目录：运行时可修改，会落盘。
 	PublicDirs []string `json:"public_dirs,omitempty"`
+	// 可切换/可挂载范围：文件里存在时以它为准；缺省用启动默认
+	// （启动根的父目录 + --root-allow）。空数组表示不开放换根与加站点。
+	// 用指针是为了区分「文件里没这项」与「显式清空」。
+	AllowRoots *[]string `json:"allow_roots,omitempty"`
 }
 
 // siteRecord 是一个持久化的附加站点。
@@ -288,6 +305,81 @@ func (s *runtimeSettings) loadSettings() {
 		}
 		s.publicDirs = cleaned
 	}
+	// 可切换/可挂载范围：文件里出现 allow_roots 时以文件为准。
+	//
+	// 单个坏条目跳过；整项都不可用时保留启动默认 —— 一个坏掉的设置文件
+	// 不该让服务起不来，也不该把范围意外清空。显式空数组是合法取值，
+	// 表示不开放换根与加站点。
+	if doc.AllowRoots != nil {
+		if roots, ok := normalizePersistedAllowRoots(*doc.AllowRoots); ok {
+			s.allowRoots = copyStrings(roots)
+			s.siteRoots = copyStrings(roots)
+			s.allowRootsFromFile = true
+		}
+	}
+}
+
+// normalizePersistedAllowRoots 归一化文件里读到的 allow_roots。
+//
+// 返回 ok=false 表示整项都不可用（比如全是相对路径/非法路径），调用方应
+// 保留启动默认，而不是把范围意外清空。显式的空数组是合法取值
+// （ok=true，返回空列表），表示不开放换根与加站点。
+func normalizePersistedAllowRoots(in []string) ([]string, bool) {
+	if len(in) == 0 {
+		return []string{}, true
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, raw := range in {
+		p := strings.TrimSpace(raw)
+		if p == "" || strings.ContainsRune(p, 0) || !filepath.IsAbs(p) {
+			continue
+		}
+		abs, err := fsutil.NormalizePath(p)
+		if err != nil {
+			continue
+		}
+		if _, ok := seen[abs]; ok {
+			continue
+		}
+		seen[abs] = struct{}{}
+		out = append(out, abs)
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+// normalizeAllowRootsStrict 校验编辑器提交的 allow_roots。
+//
+// 与启动加载不同，这里直接报错：用户在页面上明确保存一个坏路径，
+// 静默跳过会让他以为已经生效。
+func normalizeAllowRootsStrict(in []string) ([]string, error) {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for i, raw := range in {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return nil, fmt.Errorf("第 %d 项为空", i+1)
+		}
+		if strings.ContainsRune(p, 0) {
+			return nil, fmt.Errorf("第 %d 项含有非法字符", i+1)
+		}
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("第 %d 项必须是绝对路径：%q", i+1, p)
+		}
+		abs, err := fsutil.NormalizePath(p)
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 项无法解析：%w", i+1, err)
+		}
+		if _, ok := seen[abs]; ok {
+			continue
+		}
+		seen[abs] = struct{}{}
+		out = append(out, abs)
+	}
+	return out, nil
 }
 
 // unixSocketPathUsable 判断持久化的 bind 是否还能用来启动。
@@ -362,7 +454,29 @@ func (s *runtimeSettings) snapshotDoc() settingsDoc {
 	}
 	// 公开目录始终写入：这是纯运行期配置，没有对应的启动参数。
 	doc.PublicDirs = append([]string(nil), s.publicDirs...)
+	// allow_roots 是否写盘取决于「文件里原本有没有这一项」：
+	//   - 有：原样写回（哪怕值恰好等于启动默认，也保留用户显式配置）；
+	//   - 没有：不写，让 --root-allow / 启动根的父目录继续作为默认，
+	//     这样以后改启动参数仍然生效。
+	if s.allowRootsFromFile {
+		roots := copyStrings(s.allowRoots)
+		doc.AllowRoots = &roots
+	}
 	return doc
+}
+
+// copyStrings 复制一份字符串列表，并保留「nil 与空列表」的区别。
+//
+// append([]string(nil), empty...) 会把空列表变成 nil；allow_roots 用指针
+// 序列化时，nil 会写成 null，而空列表必须写成 [] —— 两者语义不同
+// （缺省 vs 显式关闭）。
+func copyStrings(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
 }
 
 // saveSettings 原子写回设置文件（路径为空时只留在内存里）。
@@ -434,6 +548,11 @@ type settingsValues struct {
 	listenPort    int
 	sites         []siteRecord
 	publicDirs    []string
+	allowRoots    []string
+	siteRoots     []string
+	// allowRootsFromFile 表示这次提交的文档里显式带了 allow_roots，
+	// 保存后应继续写盘（即使值恰好等于启动默认）。
+	allowRootsFromFile bool
 }
 
 // replaceAll 用一组新取值整体替换运行期设置并落盘一次。
@@ -447,7 +566,10 @@ func (s *runtimeSettings) replaceAll(v settingsValues) error {
 		s.listenBind = v.listenBind
 		s.listenPort = v.listenPort
 		s.sites = append([]siteRecord(nil), v.sites...)
-		s.publicDirs = append([]string(nil), v.publicDirs...)
+		s.publicDirs = copyStrings(v.publicDirs)
+		s.allowRoots = copyStrings(v.allowRoots)
+		s.siteRoots = copyStrings(v.siteRoots)
+		s.allowRootsFromFile = v.allowRootsFromFile
 		s.mu.Unlock()
 	})
 }
@@ -465,8 +587,11 @@ func newRuntimeSettings(cfg *config.Config, startRoot string) *runtimeSettings {
 		settingsFile:  cfg.SettingsFile,
 		allowAnySite:  cfg.AllowAnySite,
 	}
-	rs.loadSettings()
 
+	// 先把启动默认范围算出来：文件里没有 allow_roots 时用它；文件里有
+	// allow_roots 时，loadSettings 会覆盖下面两个运行期字段，默认范围
+	// 仍保留下来作为「删掉字段后回落」的缺省。
+	//
 	// 默认可切换范围是启动根的**父目录**：
 	// 启动根是 /srv/data 时能切到 /srv/* 下的任何地方（含兄弟目录），
 	// 但够不到系统别处 —— 既能满足「换个数据目录」的常见需求，
@@ -475,16 +600,19 @@ func newRuntimeSettings(cfg *config.Config, startRoot string) *runtimeSettings {
 	if base == "" || base == "." {
 		base = startRoot
 	}
-	rs.allowRoots = append(rs.allowRoots, base)
-
+	rs.defaultAllowRoots = append(rs.defaultAllowRoots, base)
 	for _, p := range cfg.RootAllow {
 		abs, err := fsutil.NormalizePath(p)
 		if err != nil {
 			continue
 		}
-		rs.allowRoots = append(rs.allowRoots, abs)
-		rs.siteRoots = append(rs.siteRoots, abs)
+		rs.defaultAllowRoots = append(rs.defaultAllowRoots, abs)
+		rs.defaultSiteRoots = append(rs.defaultSiteRoots, abs)
 	}
+	rs.allowRoots = copyStrings(rs.defaultAllowRoots)
+	rs.siteRoots = copyStrings(rs.defaultSiteRoots)
+
+	rs.loadSettings()
 	return rs
 }
 
@@ -497,6 +625,8 @@ func (s *runtimeSettings) AllowsSite(abs string) bool {
 	if s.allowAnySite {
 		return true
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	roots := s.siteRoots
 	if len(roots) == 0 {
 		roots = s.allowRoots
@@ -510,11 +640,13 @@ func (s *runtimeSettings) AllowsSite(abs string) bool {
 }
 
 // SiteRoots 返回当前生效的可挂载白名单（供界面提示与错误信息用）。
-// allow-any-site 下返回空，表示不限制。
+// allow-any-site 下返回 nil，表示不限制。
 func (s *runtimeSettings) SiteRoots() []string {
 	if s.allowAnySite {
 		return nil
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	src := s.siteRoots
 	if len(src) == 0 {
 		src = s.allowRoots
@@ -573,8 +705,26 @@ func (s *runtimeSettings) SetEditMaxSize(n int64) error {
 
 // AllowRoots 返回允许切换到的路径前缀（供界面展示）。
 func (s *runtimeSettings) AllowRoots() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	out := make([]string, len(s.allowRoots))
 	copy(out, s.allowRoots)
+	return out
+}
+
+// DefaultAllowRoots 返回启动时的默认可切换范围。
+//
+// 它不随运行期修改变化，供配置文件保存时判断「是否与默认值不同」。
+func (s *runtimeSettings) DefaultAllowRoots() []string {
+	out := make([]string, len(s.defaultAllowRoots))
+	copy(out, s.defaultAllowRoots)
+	return out
+}
+
+// DefaultSiteRoots 返回启动时的默认可挂载白名单。
+func (s *runtimeSettings) DefaultSiteRoots() []string {
+	out := make([]string, len(s.defaultSiteRoots))
+	copy(out, s.defaultSiteRoots)
 	return out
 }
 
@@ -583,6 +733,8 @@ func (s *runtimeSettings) AllowRoots() []string {
 // 只做字符串前缀比较，不访问文件系统 —— 白名单里的路径可能还不存在。
 // 调用方必须先把 abs 规范化（Abs + 软链解析），否则可以拿 ".." 或软链绕过。
 func (s *runtimeSettings) AllowsRoot(abs string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for _, base := range s.allowRoots {
 		if fsutil.IsWithin(base, abs) {
 			return true
