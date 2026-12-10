@@ -1,10 +1,10 @@
-/* gofs 设置面板：常规（服务根目录 / 上传上限 / 编辑上限）、上传密钥、
- * 用户与权限、升级与重启，四块做成标签页。
+/* gofs 设置面板：常规（服务根目录 / 上传上限 / 编辑上限）、配置文件
+ * （整份 settings.json）、上传密钥、用户与权限、升级与重启，做成标签页。
  *
- * 为什么合成一个入口：这四块都是管理员/高权限操作，平铺在工具栏上既占位
+ * 为什么合成一个入口：这些都是管理员/高权限操作，平铺在工具栏上既占位
  * 又零散；而且升级与重启挤在设置页底部会把弹窗拉得很长。分标签之后
- * 每块只在自己那一页出现，底部按钮也跟着当前页变（常规是「取消/保存」，
- * 其余是「关闭」，用户页多一个「新建用户」）。
+ * 每块只在自己那一页出现，底部按钮也跟着当前页变（常规与配置文件是
+ * 「取消/保存」，其余是「关闭」，用户页多一个「新建用户」）。
  *
  * 密钥与用户的内容来自 keys.js / users.js 的 keysPanel()/usersPanel()，
  * 这里只负责标签外壳与底部按钮 —— 那两个文件不再自己开弹窗。
@@ -1257,6 +1257,12 @@
         d.textContent = cur.parse_error;
         meta.appendChild(d);
       }
+      if (cur.ignored_fields && cur.ignored_fields.length) {
+        var w = document.createElement('div');
+        w.textContent = '以下字段不是配置文件支持项，保存时会被忽略：' +
+          cur.ignored_fields.join('、');
+        meta.appendChild(w);
+      }
     }
 
     function applyState(data) {
@@ -1400,11 +1406,18 @@
           throw new Error((await res.text()).trim() || ('HTTP ' + res.status));
         }
         var out = await res.json();
+        // 非设置字段（如 allow_roots）会被服务端忽略并丢弃；提示一次，
+        // 但不要把这条提示留在编辑器状态里 —— 返回的 content 已经是干净的了。
+        var ignored = out.ignored_fields || [];
+        delete out.ignored_fields;
         syncPageState(out);
 
         // 服务端返回的是规范化之后、实际写入的内容；用它刷新编辑器，
         // 用户看到的就是「重启后会读到的那份」。
         applyState(out);
+        if (ignored.length) {
+          G.toast('warn', '已忽略非设置字段：' + ignored.join('、'));
+        }
 
         // 监听变了优先处理：服务端给的跳转地址里已经带上了新前缀。
         if (out.listen_jump_url) {
@@ -1448,6 +1461,9 @@
         { label: '取消', onClick: function () { ctx.close(); } },
         { label: '保存', cls: 'primary', id: 'settings-file-save', disabled: true, onClick: function () { save(); } }
       ],
+      // 底部按钮每次切回本页都会重建，按钮的可用状态要跟着重新同步
+      // （文件只存内存、或还在加载时保持禁用）。
+      syncFooter: function () { setSaveEnabled(!!cur && !!cur.persistent); },
       dirty: dirty
     };
   }
@@ -1954,7 +1970,7 @@
   //
   // 标签按权限/是否启用条件显示，第一个可用的标签默认激活；每页只在
   // 第一次切到时才构建（惰性），切回来则复用 —— 复用是必须的，否则
-  // 来回切会把「常规」里没保存的输入丢掉。
+  // 来回切会把当前页里没保存的输入丢掉。
   async function openSettings() {
     var defs = [];
     if (G.data.allow_settings) {
@@ -2058,7 +2074,7 @@
 
     async function activate(def) {
       if (def === activeDef) return;
-      // 离开「常规」前先确认，别让未保存的改动悄悄没了。
+      // 离开当前页前先确认，别让未保存的改动悄悄没了。
       if (!(await confirmLeaveDirty())) return;
       mount(def);
       activeDef.node.hidden = true;
@@ -2082,6 +2098,9 @@
       footEl.textContent = '';
       var src = G.modalFoot(footItemsFor(def));
       while (src.firstChild) footEl.appendChild(src.firstChild);
+      // 页面自己可能有「按钮当前该不该禁用」的状态（配置文件页在加载中/
+      // 只存内存时要禁保存）。按钮是刚重建的，必须让它重新同步一次。
+      if (def.tab && def.tab.syncFooter) def.tab.syncFooter();
     }
 
     // activeTabDirty 询问当前页有没有未保存的改动。没有 dirty() 的页

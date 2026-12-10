@@ -144,7 +144,6 @@ func TestSettingsFileRejectsInvalidJSON(t *testing.T) {
 	}{
 		{"语法错误", `{ not json`, "JSON"},
 		{"顶层不是对象", `[]`, "JSON 对象"},
-		{"未知字段", `{"version":5,"titel":"拼错了"}`, "unknown field"},
 		{"版本过高", `{"version":99}`, "version"},
 		{"编辑上限为零", `{"version":5,"edit_max_size":0}`, "edit_max_size"},
 	} {
@@ -161,6 +160,79 @@ func TestSettingsFileRejectsInvalidJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSettingsFileIgnoresUnknownFields 覆盖用户实际遇到的场景：
+// settings.json 里混入了 GET /fs/settings 的派生字段（allow_roots），
+// 或拼错的字段名。编辑器应能打开、能保存，并明确列出被忽略的字段，
+// 而不是整份文件报「unknown field」。
+func TestSettingsFileIgnoresUnknownFields(t *testing.T) {
+	sf := filepath.Join(t.TempDir(), "settings.json")
+	raw := `{
+  "version": 5,
+  "title": "旧标题",
+  "allow_roots": ["/tmp"],
+  "titel": "拼错了"
+}`
+	writeFile(t, sf, []byte(raw))
+	s := settingsFileServer(t, sf)
+
+	got := do(t, s, http.MethodGet, "/fs/settings/file", nil, nil)
+	if got.code != http.StatusOK {
+		t.Fatalf("GET 返回 %d：%s", got.code, got.body)
+	}
+	rep := decodeReply(t, got.body)
+	if rep["valid"] != true {
+		t.Errorf("带未知字段的文件应可读取，valid = %v（%v）", rep["valid"], rep["parse_error"])
+	}
+	for _, want := range []string{"allow_roots", "titel"} {
+		if !replyListContains(rep["ignored_fields"], want) {
+			t.Errorf("ignored_fields 缺少 %q：%v", want, rep["ignored_fields"])
+		}
+	}
+
+	// 保存后未知字段按规范格式丢弃，其它字段正常生效。
+	content := `{
+  "version": 5,
+  "title": "新标题",
+  "allow_roots": ["/tmp"],
+  "titel": "拼错了"
+}`
+	put := putSettingsFile(t, s, content, nil)
+	if put.code != http.StatusOK {
+		t.Fatalf("保存返回 %d：%s", put.code, put.body)
+	}
+	out := decodeReply(t, put.body)
+	if out["title"] != "新标题" {
+		t.Errorf("title = %v，期望 新标题", out["title"])
+	}
+	if !replyListContains(out["ignored_fields"], "allow_roots") {
+		t.Errorf("保存响应应列出被忽略的字段：%v", out["ignored_fields"])
+	}
+	onDisk, err := os.ReadFile(sf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(onDisk), "allow_roots") || strings.Contains(string(onDisk), "titel") {
+		t.Errorf("规范格式不应保留未识别字段：\n%s", onDisk)
+	}
+
+	// 再读一次：文件已经干净，不应再提示 ignored_fields。
+	again := decodeReply(t, do(t, s, http.MethodGet, "/fs/settings/file", nil, nil).body)
+	if _, ok := again["ignored_fields"]; ok {
+		t.Errorf("规范文件不应再有 ignored_fields：%v", again["ignored_fields"])
+	}
+}
+
+// replyListContains 判断 JSON 响应里的数组是否包含某个字符串。
+func replyListContains(v any, want string) bool {
+	arr, _ := v.([]any)
+	for _, item := range arr {
+		if s, _ := item.(string); s == want {
+			return true
+		}
+	}
+	return false
 }
 
 // TestSettingsFileRejectsSiteEdits 确认站点列表不能通过整份文件保存来增删。
@@ -263,6 +335,65 @@ func TestSettingsFileLockedStartupParams(t *testing.T) {
 	}
 	if !strings.Contains(rep2.body, "listen_port") {
 		t.Errorf("错误信息应指出 listen_port：%s", rep2.body)
+	}
+}
+
+// TestSettingsFileLockedParamsAllowCurrentValue 确认启动参数锁定的项
+// 可以原样保存当前生效值 —— 否则在常规页改过前缀/端口后，配置文件页
+// 连改个标题都会被这两项拦住。
+func TestSettingsFileLockedParamsAllowCurrentValue(t *testing.T) {
+	sf := filepath.Join(t.TempDir(), "settings.json")
+	cfg := testConfig(t, t.TempDir(), "--path-prefix", "/files")
+	cfg.SettingsFile = sf
+	s := newTestServer(t, cfg)
+
+	// 常规页允许在启动参数锁定的情况下改「本轮运行」的前缀。
+	ch := do(t, s, http.MethodPut, "/files/fs/settings",
+		strings.NewReader(`{"path_prefix":"/data"}`), nil)
+	if ch.code != http.StatusOK {
+		t.Fatalf("改前缀返回 %d：%s", ch.code, ch.body)
+	}
+
+	// 配置文件里保留当前生效的 /data，保存不该被「启动参数优先」拒绝。
+	put := do(t, s, http.MethodPut, "/data/fs/settings/file",
+		strings.NewReader(`{"content":"{\"version\":5,\"path_prefix\":\"/data\",\"title\":\"改标题\"}"}`), nil)
+	if put.code != http.StatusOK {
+		t.Fatalf("原样保存当前前缀返回 %d：%s", put.code, put.body)
+	}
+	if s.settings.Title() != "改标题" {
+		t.Errorf("title = %q，期望 改标题", s.settings.Title())
+	}
+	if s.PathPrefix() != "/data" {
+		t.Errorf("前缀 = %q，期望 /data", s.PathPrefix())
+	}
+
+	// 监听同理：先由常规页改到 9000，再原样保存时不应再次重绑。
+	sf2 := filepath.Join(t.TempDir(), "settings.json")
+	rl := &fakeRelistener{can: true}
+	cfg2 := testConfig(t, t.TempDir())
+	cfg2.SettingsFile = sf2
+	cfg2.Port = 9090
+	cfg2.PortSet = true
+	cfg2.Relistener = rl
+	s2 := newTestServer(t, cfg2)
+	ch2 := do(t, s2, http.MethodPut, "/fs/settings",
+		strings.NewReader(`{"listen_port":9000}`), nil)
+	if ch2.code != http.StatusOK {
+		t.Fatalf("改端口返回 %d：%s", ch2.code, ch2.body)
+	}
+	if rl.calls != 1 {
+		t.Fatalf("Relistener 调用 %d 次，期望 1", rl.calls)
+	}
+
+	put2 := putSettingsFile(t, s2, `{"version":5,"listen_port":9000,"title":"改标题2"}`, nil)
+	if put2.code != http.StatusOK {
+		t.Fatalf("原样保存当前端口返回 %d：%s", put2.code, put2.body)
+	}
+	if rl.calls != 1 {
+		t.Errorf("原样保存不应再次重绑，Relistener 共调用 %d 次", rl.calls)
+	}
+	if s2.ListenPort() != 9000 || s2.settings.Title() != "改标题2" {
+		t.Errorf("保存后 port=%d title=%q", s2.ListenPort(), s2.settings.Title())
 	}
 }
 
