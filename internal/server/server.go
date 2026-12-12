@@ -64,6 +64,11 @@ type Server struct {
 	webdavMu     sync.Mutex
 	webdavAPI    *webdav.API
 	webdavServer *webdav.Server
+
+	// fetches 保存在运行期的「从 URL 下载」后台任务。
+	// 任务完成后再保留一段时间，供前端轮询到最终状态；进程退出即全部消失。
+	fetchMu sync.Mutex
+	fetches map[string]*fetchTask
 }
 
 // WebDAV 风格的方法，标准库未定义。
@@ -182,6 +187,7 @@ func New(cfg *config.Config, embedded fs.FS) (*Server, error) {
 		logger:         logger,
 		trustedProxies: trustedProxies,
 		authLockExempt: authLockExempt,
+		fetches:        make(map[string]*fetchTask),
 	}
 	// 恢复上次落盘的附加站点。**尽力而为**：单条坏数据只记日志、不阻止启动
 	// （与读取标题同一口径）—— 一个坏掉的设置文件不该让整个服务起不来。
@@ -257,6 +263,12 @@ func (s *Server) Handler() http.Handler {
 	// 批量重命名：整批校验通过才动手（见 handler_rename.go）。
 	mux.HandleFunc("/fs/rename-batch", s.handleRenameBatch)
 	mux.HandleFunc("/fs/extract", s.handleExtract)
+	// 从 URL 下载：后台抓取远端文件并落到当前目录。
+	// 起任务用 POST /fs/fetch，查进度用 GET /fs/fetch?id=，取消用 DELETE。
+	// 远端返回 401 时任务停在 auth_required，前端补交账号密码到
+	// POST /fs/fetch/auth 后继续。
+	mux.HandleFunc("/fs/fetch", s.handleFetch)
+	mux.HandleFunc("/fs/fetch/auth", s.handleFetchAuth)
 	mux.HandleFunc("/fs/text", s.handleText)
 	mux.HandleFunc("/fs/office", s.handleOffice)
 	mux.HandleFunc("/fs/assets/", s.handleAsset)
@@ -342,6 +354,8 @@ func (s *Server) AuthEnabled() bool { return s.auth.Enabled() }
 
 // Close 关闭日志等资源。
 func (s *Server) Close() error {
+	// 后台下载任务持有 socket 与临时文件，必须随服务一起取消。
+	s.closeFetches()
 	if s.keys != nil {
 		if err := s.keys.Flush(); err != nil {
 			s.logger.Errorf("写出上传密钥失败: %v", err)

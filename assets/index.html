@@ -107,6 +107,13 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v5"/><path d="m9.5 13.5 2.5-2.5 2.5 2.5"/></svg>
           <span>上传文件夹</span>
         </button>
+        <div class="menu-sep" role="separator"></div>
+        <!-- 服务端去远端抓文件：不依赖远端 CORS，关掉弹窗也继续下载。
+             入口放在上传菜单里，因为它和上传一样是「往当前目录放东西」。 -->
+        <button class="menu-item" id="btn-download-url" type="button" role="menuitem">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11"/><path d="m8 10 4 4 4-4"/><path d="M4 17v3h16v-3"/></svg>
+          <span>从 URL 下载</span>
+        </button>
       </div>
     </div>
 
@@ -286,6 +293,7 @@
 
 <script id="gofs-data" type="application/json">__GOFS_DATA__</script>
 <script src="__GOFS_ASSETS__app.js"></script>
+<script src="__GOFS_ASSETS__download.js"></script>
 <script src="__GOFS_ASSETS__editor.js"></script>
 <script src="__GOFS_ASSETS__keys.js"></script>
 <script src="__GOFS_ASSETS__users.js"></script>

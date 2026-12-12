@@ -954,6 +954,12 @@ svg {
 }
 .menu-item:hover:not(:disabled) { background: var(--bg-active); }
 .menu-item svg { width: var(--ico-md); height: var(--ico-md); color: var(--text-dim); flex: none; }
+/* 菜单里的分隔线：把「上传」与「从 URL 下载」两类来源分开。 */
+.menu-sep {
+  height: 1px;
+  margin: 5px 6px;
+  background: var(--border);
+}
 /* 触发按钮上的小箭头：有它才看得出「这里会展开」。 */
 .menu-wrap .caret { width: var(--ico-sm); height: var(--ico-sm); opacity: .65; margin-left: 1px; }
 
@@ -2235,6 +2241,193 @@ table.listing {
 }
 .toast-action:hover { background: var(--accent-soft); border-color: var(--accent); }
 
+/* ---------------------------------------------------- 从 URL 下载面板
+ *
+ * 固定在右下角的常驻面板。与 toast 共用右下角，所以面板出现时
+ * 由 JS 写入 --fetch-panel-h，把 toast 整体顶上去。
+ * 最小化只收起任务列表，标题行与总进度条仍在 —— 关闭弹窗后
+ * 用户还能一眼看到「下到多少了」。
+ */
+.fetch-manager {
+  position: fixed;
+  right: 20px;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  /* 高于内容与吸顶表头（≤60），低于弹窗（100）与 toast（200）。 */
+  z-index: 70;
+  width: min(380px, calc(100vw - 40px));
+  pointer-events: none;
+}
+.fetch-card {
+  pointer-events: auto;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow);
+  animation: fetch-rise .18s ease-out;
+}
+@keyframes fetch-rise {
+  from { transform: translateY(10px); opacity: 0 }
+  to { transform: none; opacity: 1 }
+}
+.fetch-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 9px 8px 9px 13px;
+}
+.fetch-head > svg {
+  flex: none;
+  width: var(--ico-md);
+  height: var(--ico-md);
+  color: var(--accent);
+}
+.fetch-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+.fetch-summary {
+  margin-left: auto;
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.fetch-toggle {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+.fetch-toggle svg { transition: transform .15s; }
+.fetch-manager.is-minimized .fetch-toggle svg { transform: rotate(180deg); }
+
+/* 总进度：展开时在标题下方，最小化时就是唯一可见的进度指示。 */
+.fetch-totalbar {
+  height: 3px;
+  background: var(--bg-active);
+  overflow: hidden;
+}
+.fetch-totalbar[hidden] { display: none; }
+.fetch-totalbar > i {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: var(--accent);
+  transition: width .25s;
+}
+.fetch-totalbar.indeterminate > i {
+  width: 35%;
+  animation: fetch-indeterminate 1.15s ease-in-out infinite;
+}
+.fetch-list {
+  max-height: min(45vh, 380px);
+  overflow: auto;
+}
+.fetch-manager.is-minimized .fetch-list { display: none; }
+
+.fetch-item {
+  padding: 10px 13px;
+  border-top: 1px solid var(--border);
+}
+.fetch-row1 {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin-bottom: 7px;
+}
+.fetch-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+  font-weight: 550;
+}
+.fetch-state {
+  flex: none;
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.fetch-item.is-downloading .fetch-state { color: var(--accent); }
+.fetch-item.is-auth .fetch-state { color: var(--warn); }
+.fetch-item.is-done .fetch-state { color: var(--ok); }
+.fetch-item.is-failed .fetch-state { color: var(--danger); }
+
+.fetch-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-active);
+  overflow: hidden;
+}
+.fetch-progress > i {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: var(--accent);
+  transition: width .25s;
+}
+.fetch-progress.indeterminate > i {
+  width: 35%;
+  animation: fetch-indeterminate 1.15s ease-in-out infinite;
+}
+@keyframes fetch-indeterminate {
+  0% { margin-left: -35% }
+  100% { margin-left: 100% }
+}
+.fetch-item.is-auth .fetch-progress > i { background: var(--warn); }
+.fetch-item.is-done .fetch-progress > i { background: var(--ok); }
+.fetch-item.is-failed .fetch-progress > i { background: var(--danger); }
+.fetch-item.is-canceled .fetch-progress > i { background: var(--text-mute); }
+
+.fetch-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-top: 5px;
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.fetch-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fetch-speed { flex: none; }
+.fetch-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 7px;
+}
+.fetch-actions[hidden] { display: none; }
+.fetch-actions .btn {
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: var(--fs-xs);
+}
+
+/* 桌面端把 toast 顶到面板上方；手机端 toast 本来就在顶栏下方，不用动。 */
+html.fetch-panel-open .toasts {
+  bottom: calc(20px + var(--fetch-panel-h, 0px) + 12px + env(safe-area-inset-bottom, 0px));
+}
+
+@media (max-width: 560px) {
+  .fetch-manager {
+    left: 12px;
+    right: 12px;
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    width: auto;
+  }
+  .fetch-list { max-height: 38vh; }
+  html.fetch-panel-open .toasts { bottom: auto; }
+}
+
+
 /* 上传失败清单：可能上百条，固定高度滚动，避免把弹窗撑出屏幕。 */
 .failure-list {
   max-height: 320px;
@@ -2270,11 +2463,13 @@ html.booting body > main,
 html.booting body > footer,
 html.booting .drop-hint,
 html.booting .toasts,
+html.booting .fetch-manager,
 html.login-open body > header,
 html.login-open body > main,
 html.login-open body > footer,
 html.login-open .drop-hint,
-html.login-open .toasts { visibility: hidden; }
+html.login-open .toasts,
+html.login-open .fetch-manager { visibility: hidden; }
 
 /* 遮挡层用和 .login-mask 同一个 --bg，登录框出现时观感是连续的，
    不会先白一下再变色。z-index 低于 .login-mask(500)，高于其余一切。
@@ -3735,12 +3930,18 @@ html.booting body::after {
 @media (prefers-reduced-motion: reduce) {
   .modal,
   .modal-mask,
-  .toast { animation: none; }
+  .toast,
+  .fetch-card { animation: none; }
   .toast { transition: none !important; }
   .btn,
   .search input,
   .drop-zone,
   .skip-link,
-  .progress-bar i { transition: none; }
-  .progress-bar.indet i { animation: none; }
+  .progress-bar i,
+  .fetch-progress > i,
+  .fetch-totalbar > i,
+  .fetch-toggle svg { transition: none; }
+  .progress-bar.indet i,
+  .fetch-progress.indeterminate > i,
+  .fetch-totalbar.indeterminate > i { animation: none; }
 }
